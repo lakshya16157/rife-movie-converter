@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parent
 RUNTIME = ROOT / "runtime"
 PLUGINS = RUNTIME / "plugins"
 MODELS = PLUGINS / "models" / "rife_v2"
+UPSCALE = PLUGINS / "models" / "upscale"
 CUDA = PLUGINS / "vsmlrt-cuda"
 VSMLRT = "https://github.com/AmusementClub/vs-mlrt/releases/download"
 TRT = f"{VSMLRT}/v15.16/vsmlrt-windows-x64-tensorrt.v15.16.7z"
@@ -115,6 +116,20 @@ def install_tensor_rt(temp, resource):
     extract(joined, PLUGINS, *members)
 
 
+def install_upscalers(temp):
+    """The upscaling checkpoints. The app converts them to ONNX on first use (see upscale.py)."""
+    from upscale import CHECKPOINTS
+
+    UPSCALE.mkdir(parents=True, exist_ok=True)
+    for name, (url, digest) in CHECKPOINTS.items():
+        if (UPSCALE / name).is_file():
+            continue
+        fetch(url, temp / name)
+        if hashlib.sha256((temp / name).read_bytes()).hexdigest() != digest:
+            raise RuntimeError(f"Unexpected {name} checksum.")
+        shutil.move(temp / name, UPSCALE / name)
+
+
 def install_runtime(temp):
     resource = gpu_resource()
     if not (RUNTIME / "probe" / "ffmpeg.exe").is_file() or not (RUNTIME / "probe" / "ffprobe.exe").is_file():
@@ -163,6 +178,7 @@ def install_runtime(temp):
         archive = temp / "dpir.7z"  # optional deblocking model, about 480 MB download
         fetch(f"{VSMLRT}/model-20211209/dpir_v3.7z", archive)
         extract(archive, PLUGINS / "models", "dpir/drunet_deblocking_color.onnx")
+    install_upscalers(temp)
     install_tensor_rt(temp, resource)
     try:
         install_frame_transport(temp)

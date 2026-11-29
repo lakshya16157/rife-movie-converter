@@ -31,6 +31,7 @@ HIDDEN = {"creationflags": subprocess.CREATE_NO_WINDOW}
 PREFERRED_MOVIE = CACHE / "preferred-movie.txt"
 STATS = RUNTIME / "benchmarks.csv"
 GPU_DEFAULTS = CACHE / "gpu-defaults.json"
+SETTINGS = CACHE / "settings.json"  # the options table from the last session
 GPU_QUERY = ["nvidia-smi", "-i", "0", "--format=csv,noheader,nounits"]
 # Task Manager's "3D" graph: the 3D engine summed over every process on the adapter the encoder runs on.
 # Prints one whole number every two seconds. English counter names only; elsewhere the column stays 0.
@@ -50,16 +51,74 @@ STAT_COLUMNS = (
     ("encoder", "Encoder", 70),
 )
 
+def display_mode():
+    """Width, height and refresh rate of the primary display in physical pixels, or None."""
+    import ctypes
+
+    class Mode(ctypes.Structure):  # DEVMODEW
+        _fields_ = [("name", ctypes.c_wchar * 32), ("spec", ctypes.c_ushort), ("driver", ctypes.c_ushort),
+                    ("size", ctypes.c_ushort), ("extra", ctypes.c_ushort), ("fields", ctypes.c_ulong),
+                    ("union", ctypes.c_byte * 16), ("color", ctypes.c_short * 5), ("form", ctypes.c_wchar * 32),
+                    ("log_pixels", ctypes.c_ushort), ("bits", ctypes.c_ulong), ("width", ctypes.c_ulong),
+                    ("height", ctypes.c_ulong), ("flags", ctypes.c_ulong), ("frequency", ctypes.c_ulong),
+                    ("rest", ctypes.c_ulong * 8)]
+
+    mode = Mode(size=ctypes.sizeof(Mode))
+    try:
+        if not ctypes.windll.user32.EnumDisplaySettingsW(None, -1, ctypes.byref(mode)):  # current settings
+            return None
+    except (AttributeError, OSError):
+        return None
+    return (mode.width, mode.height, mode.frequency) if mode.width and mode.height else None
+
+
+DISPLAY = display_mode()
 RESOLUTIONS = {
     "Source": (None, 15.5),
+    "2160p": ((3840, 2160), 15.5),
     "1440p": ((2560, 1440), 12.0),
     "1080p": ((1920, 1080), 8.0),
     "720p": ((1280, 720), 5.0),
 }
+if DISPLAY:  # the monitor's own size: upscaling further only for mpv to shrink it again wastes the GPU
+    RESOLUTIONS["Display"] = (DISPLAY[:2], next(rate for height, rate in (
+        (2160, 15.5), (1440, 12.0), (1080, 8.0), (0, 5.0)) if DISPLAY[1] >= height))
 GRAIN = {"Off": (0, 0), "Light": (1.2, 3), "Medium": (2.5, 5), "Strong": (4.0, 8)}  # (NLMeans h, BM3D sigma)
 GRAIN_METHODS = ("Fast (NLMeans)", "Best (BM3D)")
+MODELS = ("Standard", "Lite", "Fast", "Fastest")
+MOTION_SHRINK = {"Fast": 2, "Fastest": 4}  # motion picture size: half or quarter of the output
+SHARED_MOTION = {"Fastest"}  # one motion estimate per source pair, scaled to each in-between time
+# AI upscaling before RIFE; the models are described in upscale.py.
+UPSCALERS = ("Off", "Realtime", "FSR", "NIS", "RTX Video", "Film", "Restore")
+# NVIDIA RTX Video Super Resolution, the driver's tensor-core video upscaler, applied by mpv's d3d11vpp filter at
+# display time. Frames are generated at the source size and never cross back to the CPU at 4K, so live 4K keeps up:
+# 143.86 fps (6x) with no dropped frames on an RTX 3090. mpv's encoder has no D3D11 device, so it is live only.
+RTX_VIDEO = "RTX Video"
+# Game upscalers that mpv runs as shaders while drawing each frame, as games do: AMD FidelityFX Super Resolution 1
+# (EASU edge-adaptive upscaling, RCAS sharpening) and NVIDIA Image Scaling, both MIT-licensed, in mpv ports by
+# agyild (shaders/). Frames are generated at the source size; the shaders upscale to the window or screen. Over
+# every frame of three film scenes upscaled 2x to 4K, mean VMAF against the real frames was 97.07 for FSR and 96.98
+# for NIS at their defaults, 95.61 for Film, 95.12 for Realtime and 95.06 for Spline36. Live only, like RTX Video.
+SHADERS = {"FSR": ROOT / "shaders" / "FSR.glsl", "NIS": ROOT / "shaders" / "NVScaler.glsl"}
+LIVE_UPSCALERS = (RTX_VIDEO, *SHADERS)
+SHARPNESS = ("Auto", "0", "0.25", "0.5", "0.75", "1")  # Auto keeps each shader's own default
+SHARPNESS_ERROR = "Sharpness: pick Auto or enter a number from 0 to 1."
+# One click to the fastest tested settings for 1080p to 4K with 3x frames: 1.54x realtime on an RTX 3090.
+REALTIME_PRESET = {"resolution": "2160p", "upscale": "Realtime", "model": "Fastest", "rate": "3", "grain": "Off",
+                   "deblock": "Off", "parallel": "1", "encoder": "Fastest (P3 single-pass)"}
+# Game mode: upscale to the display and fill its refresh rate with generated frames, then play live. On the RTX 3090
+# with a 2560x1440 144 Hz screen, 1080p film plays at 143.9 fps (6x) with no dropped frames after startup.
+# FSR upscales while mpv draws, so frames are generated at the source size, where Fast's half-size motion is cheap.
+GAME_PRESET = {"resolution": "Display", "upscale": "FSR", "model": "Fast", "grain": "Off", "deblock": "Off",
+               "parallel": "1", "sharpness": "Auto", "encoder": "Fastest (P3 single-pass)"}
+UPSCALE_MODELS = RUNTIME / "plugins" / "models" / "upscale"
 # NVENC preset and multipass mode. Fast is the RTX 3090 tuning; Best is free only where the encoder has headroom.
-ENCODERS = {"Fast (P5 single-pass)": ("p5", "disabled"), "Best (P7 two-pass)": ("p7", "fullres")}
+# On the 3090 at 3840x2160, P5 topped out near 70 fps and P4 near 94, with equal 4K VMAF at 15.5 Mb/s.
+ENCODERS = {"Fast (P4 single-pass)": ("p4", "disabled"), "Best (P7 two-pass)": ("p7", "fullres"),
+            "Fastest (P3 single-pass)": ("p3", "disabled")}  # P3: about 128 fps at 4K on the 3090, same VMAF
+# Upload frames to the GPU and convert them to P010 there instead of in system memory (bit-identical result).
+GPU_UPLOAD = ("hwupload_cuda", "scale_cuda=format=p010le")
+LIVE_BUFFER = (24, 48)  # source frames mpv keeps decoded ahead, output frames it requests at once
 DEBLOCK = {"Off": 0, "Light": 20, "Medium": 35, "Strong": 50}  # DPIR strength
 FRAME_RATES = ("2", "2.5", "3", "4", "6", "10", "60 fps")  # suggestions; any multiplier above 1, up to 32
 RATE_ERROR = "Enter a frame multiplier above 1 and up to 32 (for example 2 or 2.5), or 60 fps."
@@ -75,14 +134,19 @@ BITRATE_NOTE = (
 )
 
 
-def output_size(video, resolution):
+def output_size(video, resolution, upscale=False):
+    """The export size: the source fitted inside the resolution. Only upscaling makes it bigger."""
     width, height = video["width"], video["height"]
     bounds, _ = RESOLUTIONS[resolution]
-    if bounds is None or (width <= bounds[0] and height <= bounds[1]):
+    if bounds is None or (not upscale and width <= bounds[0] and height <= bounds[1]):
         return width, height
     scale = min(Fraction(bounds[0], width), Fraction(bounds[1], height))
-    # 4:2:0 HEVC requires even dimensions. Round to the nearest even pixel.
-    return tuple(max(2, 2 * int(n * scale / 2 + Fraction(1, 2))) for n in (width, height))
+    if scale == 1:
+        return width, height
+    # 4:2:0 HEVC requires even dimensions. An upscaled picture is rounded to a multiple of 4, at most 2 pixels
+    # off, so Fastest can find motion on a quarter-size picture.
+    step = 4 if scale > 1 else 2
+    return tuple(max(step, step * int(n * scale / step + Fraction(1, 2))) for n in (width, height))
 
 
 def output_sar(video, size):
@@ -183,6 +247,17 @@ def supports_split_encode(ffmpeg, size):
         [ffmpeg, "-v", "error", "-f", "lavfi", "-i", "color=s={}x{}".format(*size), "-frames:v", "1",
          "-c:v", "hevc_nvenc", "-profile:v", "main10", "-pix_fmt", "p010le",
          "-split_encode_mode", "forced", "-f", "null", "-"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **HIDDEN)
+    return probe.returncode == 0
+
+
+@lru_cache(maxsize=32)
+def supports_gpu_upload(ffmpeg, size):
+    """Whether this FFmpeg and GPU can convert 10-bit frames to P010 on the GPU for NVENC."""
+    probe = subprocess.run(
+        [ffmpeg, "-v", "error", "-init_hw_device", "cuda=cu:0", "-filter_hw_device", "cu", "-f", "lavfi",
+         "-i", "color=s={}x{},format=yuv420p10le".format(*size), "-frames:v", "1", "-vf", ",".join(GPU_UPLOAD),
+         "-c:v", "hevc_nvenc", "-profile:v", "main10", "-f", "null", "-"],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **HIDDEN)
     return probe.returncode == 0
 
@@ -295,8 +370,10 @@ class Preview:
 class Export:
     def __init__(self, source, output, video, source_rate, target, duration, bitrate, sample, events,
                  resolution="Source", denoise=0, bm3d=0, deblock=0, parallel=1, labels=None,
-                 encoder=("p5", "disabled"), lite_model=False, fast=0):
-        self.lite_model, self.fast = lite_model, fast
+                 encoder=("p5", "disabled"), lite_model=False, fast=0, upscale=None, display=None, shared=False):
+        self.lite_model, self.fast, self.upscale, self.shared = lite_model, fast, upscale, shared
+        # Live only: (upscaler, output size, sharpness or None) for an upscaler that runs at display time.
+        self.display = display
         self.denoise, self.bm3d, self.deblock, self.parallel = denoise, bm3d, deblock, parallel
         self.preset, self.multipass = encoder
         self.labels = dict(labels or {}, when=time.strftime("%Y-%m-%d %H:%M"),
@@ -310,7 +387,7 @@ class Export:
         self.video, self.source_rate, self.target = video, source_rate, target
         self.duration = min(duration, 30) if sample else duration
         self.sample, self.bitrate, self.events = sample, bitrate, events
-        self.size = output_size(video, resolution)
+        self.size = output_size(video, resolution, bool(upscale))
         self.cancel = threading.Event()
         self.done = threading.Event()
         self.file_lock = threading.Lock()
@@ -319,6 +396,77 @@ class Export:
         self.log = CACHE / f"export-{key}.log"
         self.config = CACHE / f"export-{key}.json"
         self.encoder = None
+
+    def color(self):
+        """VapourSynth matrix name, whether the range is full, and FFmpeg's chroma location."""
+        matrices = {"bt709": "709", "smpte170m": "170m", "bt470bg": "470bg",
+                    "bt2020nc": "2020ncl", "fcc": "fcc", "smpte240m": "240m"}
+        matrix = matrices.get(self.video.get("color_space"), "709" if self.video["height"] >= 720 else "170m")
+        full = self.video.get("color_range") == "pc" or self.video.get("pix_fmt", "").startswith("yuvj")
+        chroma = self.video.get("chroma_location", "left")
+        if chroma not in ("left", "center", "topleft", "top", "bottomleft", "bottom"):
+            chroma = "left"
+        return matrix, full, chroma
+
+    def job(self):
+        """The settings render.py reads, for an export or for live playback."""
+        stat = self.source.stat()
+        index_key = hashlib.sha256(f"{self.source}|{stat.st_size}|{stat.st_mtime_ns}".encode()).hexdigest()[:24]
+        matrix, full, chroma = self.color()
+        chroma_map = {"topleft": "top_left", "bottomleft": "bottom_left"}
+        return dict(
+            source=str(self.source), index=str(CACHE / f"{index_key}.ffindex"),
+            track=self.video["index"], source_rate=str(self.source_rate),
+            output_rate=str(self.target), sample_seconds=self.duration if self.sample else 0,
+            matrix=matrix, range="full" if full else "limited",
+            chroma=chroma_map.get(chroma, chroma), size=self.size,
+            dovi_map=self.video.get("dovi_map", False), denoise=self.denoise,
+            bm3d=self.bm3d, deblock=self.deblock, parallel=self.parallel, lite_model=self.lite_model, fast=self.fast,
+            upscale=self.upscale, shared=self.shared,
+        )
+
+    def play_live(self, fullscreen=False):
+        """Play the source in mpv with the same processing, live. Returns the mpv process."""
+        if self.video.get("dovi_map"):
+            raise ValueError("Live playback does not map Dolby Vision. Export this movie instead.")
+        embedded = embedded_python()
+        if not embedded:
+            raise ValueError("Live playback needs the portable VapourSynth host. Run Set Up RIFE.cmd once.")
+        # The screen shows 8 bits; 8-bit frames halve mpv's upload of each frame at 4K.
+        self.config.write_text(json.dumps(dict(self.job(), bits=8)), encoding="utf-8")
+        env = dict(os.environ, PYTHONIOENCODING="utf-8", RIFE_JOB=str(self.config), RIFE_APP=str(ROOT),
+                   PATH=str(FFMPEG.parent) + os.pathsep + os.environ.get("PATH", ""), **embedded)
+        script = str(ROOT / "live.vpy")
+        # mpv reads a length-prefixed value literally, so the colon in C:\ does not end the option.
+        live = (f"vapoursynth=file=%{len(script)}%{script}:buffered-frames={LIVE_BUFFER[0]}"
+                f":concurrent-frames={LIVE_BUFFER[1]}")
+        extra = [f"--fs={'yes' if fullscreen else 'no'}"]
+        if self.display:
+            name, (width, height), sharpness = self.display
+            extra.append(f"--geometry={width}x{height}")  # mpv shrinks a window larger than the screen to fit
+            if name == RTX_VIDEO:
+                scale = min(Fraction(width, self.size[0]), Fraction(height, self.size[1]))
+                # mpv uploads the generated frames to the GPU for d3d11vpp, which needs its D3D11 interop loaded.
+                live += f",d3d11vpp=scale={float(scale):.6f}:scaling-mode=nvidia"
+                extra.append("--gpu-hwdec-interop=d3d11va")
+            elif name == "FSR":
+                shader = SHADERS["FSR"]
+                if sharpness is not None:
+                    # RCAS counts stops of reduction from full sharpness: 0 is the most, 2 the least.
+                    stops = round(2 * (1 - sharpness), 3)
+                    text = shader.read_text(encoding="utf-8").replace(
+                        "#define SHARPNESS 0.2 ", f"#define SHARPNESS {stops} ", 1)
+                    shader = CACHE / f"FSR-sharpness-{stops}.glsl"
+                    shader.write_text(text, encoding="utf-8")
+                extra.append(f"--glsl-shaders={shader}")
+            else:
+                extra.append(f"--glsl-shaders={SHADERS[name]}")
+                if sharpness is not None:
+                    extra.append(f"--glsl-shader-opts=Sharpness={sharpness}")
+        return subprocess.Popen(
+            [PLAYER, "--no-config", "--hwdec=auto-copy", "--force-media-title=Live: " + self.source.name,
+             "--keep-open=yes", "--osd-level=1", f"--log-file={self.log}", *extra, f"--vf={live}", "--",
+             self.source], env=env, **HIDDEN)
 
     def cancel_render(self):
         if self.cancel.is_set():
@@ -377,29 +525,8 @@ class Export:
                 raise RuntimeError("Another RIFE export is running in this app folder.") from error
             if self.video.get("color_error"):
                 raise ValueError(self.video["color_error"])
-            stat = self.source.stat()
-            index_key = hashlib.sha256(
-                f"{self.source}|{stat.st_size}|{stat.st_mtime_ns}".encode()
-            ).hexdigest()[:24]
-            matrix_tag = self.video.get("color_space")
-            matrices = {"bt709": "709", "smpte170m": "170m", "bt470bg": "470bg",
-                        "bt2020nc": "2020ncl", "fcc": "fcc", "smpte240m": "240m"}
-            matrix = matrices.get(matrix_tag, "709" if self.video["height"] >= 720 else "170m")
-            full = self.video.get("color_range") == "pc" or self.video.get("pix_fmt", "").startswith("yuvj")
-            chroma_map = {"topleft": "top_left", "bottomleft": "bottom_left"}
-            chroma = self.video.get("chroma_location", "left")
-            if chroma not in ("left", "center", "topleft", "top", "bottomleft", "bottom"):
-                chroma = "left"
-            job = dict(
-                source=str(self.source), index=str(CACHE / f"{index_key}.ffindex"),
-                track=self.video["index"], source_rate=str(self.source_rate),
-                output_rate=str(self.target), sample_seconds=self.duration if self.sample else 0,
-                matrix=matrix, range="full" if full else "limited",
-                chroma=chroma_map.get(chroma, chroma), size=self.size,
-                dovi_map=self.video.get("dovi_map", False), denoise=self.denoise,
-                bm3d=self.bm3d, deblock=self.deblock, parallel=self.parallel, lite_model=self.lite_model, fast=self.fast,
-            )
-            self.config.write_text(json.dumps(job), encoding="utf-8")
+            _, full, chroma = self.color()
+            self.config.write_text(json.dumps(self.job()), encoding="utf-8")
             input_tags = []
             if master := self.video.get("mastering_display"):
                 input_tags += ["-mastering_display:v:0", master]
@@ -410,17 +537,20 @@ class Export:
             subtitle_input = 2 if self.video.get("split_track_inputs", True) else 1
             source_inputs = track_input * subtitle_input
             split_encode = ["-split_encode_mode", "forced"] if supports_split_encode(FFMPEG, self.size) else []
+            gpu_upload = supports_gpu_upload(FFMPEG, self.size)
             embedded = embedded_python()
             # FFmpeg can otherwise exit successfully after a frame request fails mid-stream.
             video_input = ["-xerror", "-f", "vapoursynth", "-i", ROOT / "export.vpy"] if embedded else [
                 "-f", "yuv4mpegpipe", "-i", "pipe:0"]
             args = [FFMPEG, "-hide_banner", "-loglevel", "warning", "-nostdin", "-n",
                     "-progress", "pipe:1", "-stats_period", "1",
+                    *(("-init_hw_device", "cuda=cu:0", "-filter_hw_device", "cu") if gpu_upload else ()),
                     "-itsoffset", str(self.video["offset"]), *input_tags, *video_input,
                     *source_inputs,
                     "-map", "0:v:0", "-map", "1:a?", "-map", f"{subtitle_input}:s?", "-map", f"{subtitle_input}:t?",
                     "-map_metadata", "1", "-map_chapters", "-1" if self.sample else "1",
-                    "-c:a", "copy", "-c:s", "copy", "-c:t", "copy", "-c:v", "hevc_nvenc", "-profile:v", "main10", "-pix_fmt", "p010le",
+                    "-c:a", "copy", "-c:s", "copy", "-c:t", "copy", "-c:v", "hevc_nvenc", "-profile:v", "main10",
+                    *(() if gpu_upload else ("-pix_fmt", "p010le")),
                     "-preset", self.preset, "-tune", "hq", "-multipass", self.multipass,
                     "-spatial-aq", "1", "-temporal-aq", "1",
                     "-rc-lookahead", "32", *split_encode, "-rc", "vbr", "-b:v", f"{self.bitrate}M",
@@ -436,12 +566,16 @@ class Export:
             sar = output_sar(self.video, self.size)
             if sar != 1:
                 filters.append(f"setsar=sar={sar}:max=65535")
+            if gpu_upload:
+                filters += GPU_UPLOAD
             args += ["-vf", ",".join(filters), "-chroma_sample_location", chroma]
             args += ["-flush_packets", "1", "-cluster_time_limit", "1000",
                      "-max_interleave_delta", "1000000", self.path]
             env = dict(os.environ, PYTHONIOENCODING="utf-8", RIFE_JOB=str(self.config), **embedded)
             with self.log.open("wb") as log:
                 log.write(b"Frame transport: embedded VapourSynth\n" if embedded else b"Frame transport: Y4M pipe\n")
+                log.write(b"Encoder input: P010 converted on the GPU\n" if gpu_upload
+                          else b"Encoder input: P010 converted in system memory\n")
                 log.flush()
                 if not embedded:
                     worker = subprocess.Popen([PYTHON, ROOT / "render.py", self.config],
@@ -522,18 +656,28 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("RIFE Movie Converter")
-        self.geometry("1130x940")
-        self.minsize(1120, 920)
+        self.geometry("1130x1030")
+        self.minsize(1120, 1010)
         self.source = None
         self.job = None
+        self.player = None  # the live playback mpv process
         self.events = queue.Queue()
         self.rate = tk.StringVar(value="2")
         self.model = tk.StringVar(value="Standard")
         self.resolution = tk.StringVar(value="Source")
+        self.upscale = tk.StringVar(value="Off")
+        self.sharpness = tk.StringVar(value="Auto")
         self.bitrate = tk.StringVar(value="Auto")
         self.grain = tk.StringVar(value="Off")
+        self.grain_method = tk.StringVar(value=GRAIN_METHODS[0])
+        self.deblock = tk.StringVar(value="Off")
         self.parallel = tk.StringVar(value="1")
         self.encoder_quality = tk.StringVar(value=next(iter(ENCODERS)))
+        # The options table, by its name in settings.json. Saved on close and when an export starts.
+        self.settings = {"resolution": self.resolution, "upscale": self.upscale, "sharpness": self.sharpness,
+                         "model": self.model, "rate": self.rate,
+                         "bitrate": self.bitrate, "grain": self.grain, "grain_method": self.grain_method,
+                         "deblock": self.deblock, "parallel": self.parallel, "encoder": self.encoder_quality}
         self.live = None
         try:
             self.gpu = subprocess.run([*GPU_QUERY, "--query-gpu=name"], capture_output=True, text=True,
@@ -541,11 +685,11 @@ class App(tk.Tk):
         except OSError:
             self.gpu = ""
         self.detected = None
+        restored = self.restore_settings()
         if self.gpu:
-            threading.Thread(target=lambda: setattr(self, "detected", best_encoder(self.gpu)), daemon=True).start()
+            if "encoder" not in restored:  # the encoder last used on this card wins over its measured default
+                threading.Thread(target=lambda: setattr(self, "detected", best_encoder(self.gpu)), daemon=True).start()
             self.title(f"RIFE Movie Converter — {self.gpu}")
-        self.grain_method = tk.StringVar(value=GRAIN_METHODS[0])
-        self.deblock = tk.StringVar(value="Off")
         self.movie = tk.StringVar(value="Choose a movie to get started.")
         self.description = tk.StringVar()
         self.estimate = tk.StringVar()
@@ -555,6 +699,7 @@ class App(tk.Tk):
         self.build()
         self.rate.trace_add("write", self.update_estimate)
         self.resolution.trace_add("write", self.update_estimate)
+        self.upscale.trace_add("write", self.upscale_changed)
         self.bitrate.trace_add("write", self.update_estimate)
         self.protocol("WM_DELETE_WINDOW", self.close)
         self.after(250, self.poll)
@@ -578,8 +723,11 @@ class App(tk.Tk):
         ttk.Separator(table).grid(row=1, column=0, columnspan=3, sticky="ew", pady=(0, 4))
         self.resolution_option = ttk.Combobox(table, textvariable=self.resolution, values=tuple(RESOLUTIONS),
                                               state="readonly", width=14)
+        self.upscale_option = ttk.Combobox(table, textvariable=self.upscale, values=UPSCALERS,
+                                           state="readonly", width=14)
+        self.sharpness_option = ttk.Combobox(table, textvariable=self.sharpness, values=SHARPNESS, width=14)
         self.fps_option = ttk.Combobox(table, textvariable=self.rate, values=FRAME_RATES, width=14)
-        self.model_option = ttk.Combobox(table, textvariable=self.model, values=("Standard", "Lite", "Fast"),
+        self.model_option = ttk.Combobox(table, textvariable=self.model, values=MODELS,
                                          state="readonly", width=14)
         self.bitrate_entry = ttk.Entry(table, textvariable=self.bitrate, width=17)
         self.grain_option = ttk.Combobox(table, textvariable=self.grain, values=tuple(GRAIN), width=14)
@@ -591,11 +739,22 @@ class App(tk.Tk):
                                            state="readonly", width=20)
         rows = (
             ("Resolution", self.resolution_option,
-             "Output size. Source keeps the original size; the others only scale down."),
+             "Output size. Source keeps the original size. Without upscaling the others only scale down; with "
+             "upscaling the picture is enlarged to fit, for example 1080p to 2160p."),
+            ("Upscaling", self.upscale_option,
+             "Realtime, Film and Restore are AI upscalers for exports and live playback (Realtime: about 100 fps "
+             "from 1080p to 4K on an RTX 3090). FSR (AMD), NIS (NVIDIA) and RTX Video (NVIDIA's tensor-core video "
+             "upscaler) are game upscalers that mpv runs while drawing, for Play live and Game mode only; frames "
+             "are generated at the source size, so live 4K keeps up at 144 fps. FSR scored highest in a film test."),
+            ("Sharpness", self.sharpness_option,
+             "For FSR and NIS: 0 is the softest, 1 the sharpest. Auto keeps each upscaler's own setting (FSR "
+             "0.9, NIS 0.25). Too sharp shows halos around edges and makes grain crawl."),
             ("RIFE model", self.model_option,
-             "Fast finds motion on a half-size picture and moves the full-size pixels, as televisions do. About "
-             "twice the speed of Standard at 4K; best at 1080p and above. Lite is a smaller model at full size. "
-             "Compare a sample for differences around moving edges."),
+             "Fast finds motion on a half-size picture and moves the full-size pixels, as televisions do. More "
+             "than twice the speed of Standard at 4K; best at 1080p and above. Fastest finds motion once per "
+             "pair of source frames on a quarter-size picture and scales it to each in-between frame, as "
+             "televisions do: at 4K 6x its engine is 3x faster than Fast, and it scored 0.5 VMAF lower on "
+             "withheld film frames. Lite is a smaller model at full size."),
             ("Frame multiplier", self.fps_option,
              "How many times the frame rate is multiplied. Type any number above 1, up to 32 (2.5 turns 24 fps "
              "into 60), or pick 60 fps. Whole numbers keep every original frame; other values regenerate most "
@@ -613,9 +772,9 @@ class App(tk.Tk):
              "Scales how many frames are worked on at once. 1 is the tested default. Lower it (0.5) if memory "
              "runs out; raise it (1.5 or 2) if the GPU and CPU are not busy. From 0.25 to 4."),
             ("Encoder", self.encoder_option,
-             "Best gives slightly higher quality at the same bitrate. It is nearly free on cards with two encoder "
-             "chips and about 30% slower on cards with one. The default comes from a one-time speed test of "
-             "this card's encoder."),
+             "Fastest (P3), Fast (P4) and Best (P7 two-pass) scored within 0.1 4K VMAF of each other in a film "
+             "test; P3 files are about 4% bigger. On an RTX 3090 at 4K, P3 encodes about 128 fps and P4 about 94. "
+             "Best is nearly free on cards with two encoder chips. The default comes from a one-time encoder test."),
         )
         for row, (name, control, description) in enumerate(rows, start=2):
             ttk.Label(table, text=name).grid(row=row, column=0, sticky="nw", padx=(0, 16), pady=4)
@@ -628,8 +787,11 @@ class App(tk.Tk):
         self.start = ttk.Button(actions, text="Export movie…", state="disabled", command=lambda: self.export(False))
         self.sample = ttk.Button(actions, text="Export first 30 sec…", state="disabled", command=lambda: self.export(True))
         self.watch = ttk.Button(actions, text="Watch export", state="disabled", command=self.watch_export)
+        self.play = ttk.Button(actions, text="Play live", state="disabled", command=self.play_live)
+        self.preset = ttk.Button(actions, text="Realtime 4K settings", command=self.realtime_preset)
+        self.game = ttk.Button(actions, text="Game mode", state="disabled", command=self.game_mode)
         self.stop = ttk.Button(actions, text="Cancel export", state="disabled", command=self.stop_export)
-        for button in (self.start, self.sample, self.watch, self.stop):
+        for button in (self.start, self.sample, self.play, self.game, self.watch, self.stop, self.preset):
             button.pack(side="left", padx=(0, 8))
         ttk.Progressbar(panel, variable=self.percent, maximum=100).pack(fill="x", pady=(0, 10))
         ttk.Label(panel, textvariable=self.status, font=("Segoe UI", 10, "bold"), wraplength=610).pack(anchor="w")
@@ -652,6 +814,33 @@ class App(tk.Tk):
                                        state="normal" if STATS.is_file() else "disabled")
         self.stats_button.pack(side="left")
 
+    def restore_settings(self):
+        """Sets the options table to the last session's values. Returns the names it set."""
+        try:
+            saved = json.loads(SETTINGS.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return set()
+        if not isinstance(saved, dict):
+            return set()
+        if saved.get("gpu") != self.gpu:
+            saved.pop("encoder", None)  # a different card: let its own encoder test pick the default
+        offered = {"resolution": RESOLUTIONS, "upscale": UPSCALERS, "model": MODELS, "grain_method": GRAIN_METHODS, "encoder": ENCODERS}
+        restored = set()
+        for name, variable in self.settings.items():
+            value = saved.get(name)
+            # Typed values are checked at export. A pick list keeps its default if it no longer offers the value.
+            if isinstance(value, str) and (name not in offered or value in offered[name]):
+                variable.set(value)
+                restored.add(name)
+        return restored
+
+    def save_settings(self):
+        values = {name: variable.get() for name, variable in self.settings.items()}
+        try:
+            SETTINGS.write_text(json.dumps({"gpu": self.gpu, **values}, indent=1), encoding="utf-8")
+        except OSError:
+            pass  # remembering the options must never stop an export or block closing the app
+
     def choose(self):
         folder = self.source.parent if self.source else Path.home() / "Videos"
         name = filedialog.askopenfilename(initialdir=folder, title="Choose a movie",
@@ -672,8 +861,8 @@ class App(tk.Tk):
             f"{video['width']} × {video['height']}   ·   {float(self.source_rate):.3f} fps   ·   "
             f"{timecode(self.duration)}   ·   Export as {video['export_color']}"
         )
-        self.start.configure(state="normal")
-        self.sample.configure(state="normal")
+        for button in (self.start, self.sample, self.play, self.game):
+            button.configure(state="normal" if button is not self.game or DISPLAY else "disabled")
         self.update_estimate()
 
     def target(self):
@@ -706,34 +895,61 @@ class App(tk.Tk):
             return RESOLUTIONS[self.resolution.get()][1]
         return self.number(self.bitrate, 1, 120, BITRATE_ERROR)
 
+    def upscale_changed(self, *_):
+        # Upscaling needs a target size; 2160p is the usual one.
+        if self.upscale.get() != "Off" and self.resolution.get() == "Source":
+            self.resolution.set("2160p")
+        self.update_estimate()
+
     def update_estimate(self, *_):
         if self.source:
             try:
                 bitrate = self.get_bitrate()
                 size = self.duration * bitrate / 8000
-                width, height = output_size(self.video, self.resolution.get())
+                upscale = self.upscale.get()
+                width, height = output_size(self.video, self.resolution.get(), upscale != "Off")
+                enlarged = width > self.video["width"] or height > self.video["height"]
                 self.estimate.set(
-                    f"{width} × {height} at {float(self.target()):.3f} fps   ·   "
+                    f"{width} × {height}{f' ({upscale} upscaling)' if enlarged else ''} at "
+                    f"{float(self.target()):.3f} fps   ·   "
                     f"{bitrate:g} Mb/s video   ·   About {size:.1f} GB plus audio and subtitles"
                 )
             except ValueError as error:
                 self.estimate.set(str(error))
 
     def set_busy(self, busy):
-        for control in (self.pick, self.start, self.sample, self.bitrate_entry, self.fps_option,
+        for control in (self.pick, self.start, self.sample, self.play, self.game, self.preset, self.sharpness_option,
+                        self.bitrate_entry, self.fps_option,
                         self.grain_option, self.deblock_option, self.parallel_entry):
             control.configure(state="disabled" if busy else "normal")
-        for control in (self.resolution_option, self.method_option, self.encoder_option, self.model_option):
+        for control in (self.resolution_option, self.upscale_option, self.method_option, self.encoder_option,
+                        self.model_option):
             control.configure(state="disabled" if busy else "readonly")
         self.stop.configure(state="normal" if busy else "disabled")
 
-    def export(self, sample):
+    def checked(self, live=False):
+        """The options table, checked. Shows the first problem and returns None."""
         try:
             bitrate, target = self.get_bitrate(), self.target()
             model = self.model.get()
             lite_model = model == "Lite"
             if lite_model and not (RUNTIME / "plugins/models/rife_v2/rife_v4.25_lite.onnx").is_file():
                 raise ValueError("Run Set Up RIFE.cmd to install the Lite model.")
+            upscale = self.upscale.get()
+            if upscale in LIVE_UPSCALERS and not live:
+                raise ValueError(f"{upscale} upscaling runs while mpv draws the picture, so it works in Play live "
+                                 "and Game mode only. For an export, choose Realtime.")
+            sharpness = None
+            if self.sharpness.get().strip().lower() != "auto":
+                sharpness = self.number(self.sharpness, 0, 1, SHARPNESS_ERROR)
+            if upscale != "Off":
+                from upscale import model_files
+
+                if self.resolution.get() == "Source":
+                    raise ValueError("Upscaling: choose the output resolution, for example 2160p.")
+                if upscale not in LIVE_UPSCALERS and not all((UPSCALE_MODELS / name).is_file()
+                                                    for name in model_files(upscale)):
+                    raise ValueError("Run Set Up RIFE.cmd to install the upscaling models.")
             if target <= self.source_rate:
                 raise ValueError("The output rate must be higher than the source rate. Use a multiplier above 1.")
             grain = self.number(self.grain, 0, 20, GRAIN_ERROR, GRAIN)
@@ -745,9 +961,83 @@ class App(tk.Tk):
                 raise ValueError(self.video["color_error"])
         except ValueError as error:
             messagebox.showerror("Check export settings", str(error))
+            return None
+        return dict(bitrate=bitrate, target=target, model=model, lite_model=lite_model, upscale=upscale,
+                    grain=grain, deblock=deblock, parallel=parallel, sharpness=sharpness)
+
+    def make_job(self, options, path, sample):
+        """An Export of the source with the checked options."""
+        resolution, upscale, model = self.resolution.get(), options["upscale"], options["model"]
+        grain, deblock, parallel = options["grain"], options["deblock"], options["parallel"]
+        width, height = output_size(self.video, resolution, upscale != "Off")
+        enlarged = width > self.video["width"] or height > self.video["height"]
+        at_display = upscale in LIVE_UPSCALERS and enlarged
+        if at_display:  # frames are generated at the source size; mpv upscales them on the GPU while drawing
+            resolution = "Source"
+        h, sigma = grain if isinstance(grain, tuple) else (grain, grain)  # a typed number is used as is
+        fast = self.grain_method.get() == GRAIN_METHODS[0]
+        cleanup = [f"{upscale} upscale"] if enlarged else []
+        cleanup += [f"{'NLMeans' if fast else 'BM3D'} {h if fast else sigma:g}"] if h else []
+        cleanup += [f"DPIR {deblock:g}"] if deblock else []
+        target = options["target"]
+        return Export(self.source, path, self.video, self.source_rate, target,
+                      self.duration, options["bitrate"], sample, self.events, resolution=resolution,
+                      deblock=deblock, denoise=h if fast else 0, bm3d=0 if fast else sigma,
+                      parallel=parallel, encoder=ENCODERS[self.encoder_quality.get()],
+                      lite_model=options["lite_model"], fast=MOTION_SHRINK.get(model, 0),
+                      shared=model in SHARED_MOTION,
+                      upscale=upscale if enlarged and not at_display else None,
+                      display=(upscale, (width, height), options["sharpness"]) if at_display else None,
+                      labels=dict(
+                          gpu=self.gpu, output=f"{width}x{height}", parallel=f"{parallel:g}",
+                          multiplier=f"{float(target / self.source_rate):.3g}x" + ("" if model == "Standard" else f" {model}"),
+                          cleanup=" + ".join(cleanup) or "none"))
+
+    def realtime_preset(self):
+        """Realtime upscaling to 4K, Fastest frame generation at 3x and the P3 encoder."""
+        for name, value in REALTIME_PRESET.items():
+            self.settings[name].set(value)
+        self.status.set("Realtime 4K settings")
+        self.detail.set("1080p to 4K with 3x frames. On an RTX 3090 this exports at 1.54x playback speed and plays "
+                        "live in mpv. Choose 2 as the multiplier for more headroom.")
+
+    def game_mode(self):
+        """Upscale to the display, generate frames up to its refresh rate, and play live."""
+        width, height, refresh = DISPLAY
+        # Whole multipliers only: the packed engines make every in-between frame of a pair in one call, up to 6x.
+        multiplier = max(2, min(6, int(refresh / float(self.source_rate) + 0.01)))
+        for name, value in GAME_PRESET.items():
+            self.settings[name].set(value)
+        self.rate.set(str(multiplier))
+        self.play_live(fullscreen=True)
+        self.status.set(f"Game mode: {width} × {height} at {float(self.source_rate) * multiplier:.2f} fps "
+                        f"({multiplier}x) for a {refresh} Hz display")
+
+    def play_live(self, fullscreen=False):
+        options = self.checked(live=True)
+        if options is None:
             return
+        if self.player and self.player.poll() is None:
+            self.player.terminate()  # one live player at a time; both would share the GPU
+        self.save_settings()
+        try:
+            self.player = self.make_job(options, CACHE / "live.mkv", False).play_live(fullscreen)
+        except (OSError, ValueError) as error:
+            messagebox.showerror("Could not start live playback", str(error))
+            return
+        self.status.set("Live playback started in mpv")
+        self.detail.set("The first time at a new size or setting, mpv shows a black picture for a few minutes while "
+                        "the GPU engines are built. Exporting a 30-second sample with the same settings builds them too.")
+
+    def export(self, sample):
+        options = self.checked()
+        if options is None:
+            return
+        bitrate, target, upscale = options["bitrate"], options["target"], options["upscale"]
         resolution = self.resolution.get()
-        size_tag = "" if resolution == "Source" else f"{resolution}-"
+        width, height = output_size(self.video, resolution, upscale != "Off")
+        enlarged = width > self.video["width"] or height > self.video["height"]
+        size_tag = ("" if resolution == "Source" else f"{resolution}-") + (f"{upscale}-" if enlarged else "")
         suffix = f".RIFE-{size_tag}{float(target):.3f}fps" + (".sample" if sample else "")
         name = filedialog.asksaveasfilename(initialdir=self.source.parent,
             initialfile=f"{self.source.stem}{suffix}.mkv", defaultextension=".mkv",
@@ -762,28 +1052,16 @@ class App(tk.Tk):
         if shutil.disk_usage(path.parent).free < (expected * bitrate * 125000 * 1.25 + 100_000_000):
             messagebox.showerror("Disk space", "Choose a drive with more free space for this bitrate.")
             return
+        self.save_settings()
         if self.job and self.job.preview:
             self.job.preview.close()
-        h, sigma = grain if isinstance(grain, tuple) else (grain, grain)  # a typed number is used as is
-        fast = self.grain_method.get() == GRAIN_METHODS[0]
-        width, height = output_size(self.video, resolution)
-        cleanup = [f"{'NLMeans' if fast else 'BM3D'} {h if fast else sigma:g}"] if h else []
-        cleanup += [f"DPIR {deblock:g}"] if deblock else []
         self.live = None
-        self.job = Export(self.source, path, self.video, self.source_rate, target,
-                          self.duration, bitrate, sample, self.events, resolution=resolution,
-                          deblock=deblock, denoise=h if fast else 0, bm3d=0 if fast else sigma,
-                          parallel=parallel, encoder=ENCODERS[self.encoder_quality.get()], lite_model=lite_model,
-                          fast=2 if model == "Fast" else 0,
-                          labels=dict(
-                              gpu=self.gpu, output=f"{width}x{height}", parallel=f"{parallel:g}",
-                              multiplier=f"{float(target / self.source_rate):.3g}x" + ("" if model == "Standard" else f" {model}"),
-                              cleanup=" + ".join(cleanup) or "none"))
+        self.job = self.make_job(options, path, sample)
         self.percent.set(0)
         self.set_busy(True)
         self.watch.configure(state="disabled")
-        self.status.set("Preparing RIFE…")
-        self.detail.set("The first export at a resolution can take a few minutes to prepare the GPU engine.")
+        self.status.set("Preparing upscaling and RIFE…" if enlarged else "Preparing RIFE…")
+        self.detail.set("The first export at a resolution can take a few minutes to prepare the GPU engines.")
         threading.Thread(target=self.job.run, daemon=True).start()
 
     def stop_export(self):
@@ -853,6 +1131,7 @@ class App(tk.Tk):
         self.after(250, self.poll)
 
     def close(self):
+        self.save_settings()
         if self.job and not self.job.done.is_set():
             if not messagebox.askyesno("Export is running", "Cancel the export and close the app?"):
                 return

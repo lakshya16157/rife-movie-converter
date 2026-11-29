@@ -1,6 +1,6 @@
 # RTX 3090 export benchmarks
 
-This Windows build was tested with an RTX 3090 (24 GB), a Ryzen 9 5950X, and the runtime used by upstream commit `a16c08f`. The desktop shortcut is named **RIFE Movie Converter - RTX 3090**.
+This Windows build was tested with an RTX 3090 (24 GB), a Ryzen 9 5950X, and the runtime used by upstream commit `a16c08f`. The [native 3840×2160 section](#native-38402160-exports) covers the later 4K tuning. The desktop shortcut is named **RIFE Movie Converter - RTX 3090**.
 
 ## Method
 
@@ -153,3 +153,228 @@ A controlled test passed black, NaN and infinity through the same VapourSynth BT
 The Lite TensorRT path is the leading suspect because the corruption affects only generated frames. A separate system with an RTX 5070 Ti was reported to have produced the audio. Confirm whether that system also rendered the video before attributing the trigger to it. The RTX 5070 Ti and RTX 3090 have different compute capabilities, and the RTX 3090 runs did not reproduce the original failure. FP16 overflow can produce infinity and NaN. The exact failing operation and execution mode remain unconfirmed. [NVIDIA GPU compute capabilities](https://developer.nvidia.com/cuda/gpus) · [TensorRT precision and overflow](https://docs.nvidia.com/deeplearning/tensorrt/10.x.x/inference-library/accuracy-considerations.html)
 
 To isolate the trigger, use the same source frames, model, build and settings on the machine that rendered the video. Record the driver and TensorRT versions. Inspect Lite's raw RGB output for NaN and infinity before color conversion and compare it with the converted YUV before NVENC. If RGB is already invalid, repeat with CUDA Graphs disabled while keeping FP16, then test FP32 with CUDA Graphs still disabled. If the pre-encode frames are clean, compare them with a software decode of the encoded stream to narrow the investigation to the encoder handoff or encoding.
+
+## Native 3840×2160 exports
+
+Measured on 2026-11-22 on the same RTX 3090 and Ryzen 9 5950X, with 96 GB of DDR4-3600, TensorRT 10.16 and FFmpeg 9.0. The source was a 4K WEB release of *Hercules* (1997): HEVC Main 10, 3840×2160 SDR BT.709, 24000/1001 fps, about 6.4 Mb/s. Exports used the source resolution, 15.5 Mb/s, copied AAC and subtitles, warm engines and the first 30 seconds unless stated. Output fps is the app's own figure, counted from the first encoded frame.
+
+Before these changes, a full-movie Fast 2× export ran at 44 fps (0.92×) and a Lite 2× export at 26.3 fps (0.55×), both with the GPU 59% busy. Measured one stage at a time, nothing in the pipeline should have been that slow:
+
+| Stage, measured alone | Rate |
+|---|---:|
+| FFMS2 HEVC decoding, 8 threads | 155 fps |
+| TensorRT Lite engine at 3840×2176, compute only | 31.6 frame pairs/s (63 output fps at 2×) |
+| TensorRT Fast 2× engine at 3840×2176, compute only | 65 frame pairs/s |
+| NVENC HEVC Main 10 at P5 | 70 fps |
+
+### Frame cache
+
+Wrapping the source in a counter showed FFMS2 delivering 2,186 frames for 530 source frames in a Lite 2× run: VapourSynth's 4 GB cache evicted 4K frames before the second frame pair or the output read them, and each eviction decoded again from the previous keyframe. Lite ran at 28.8 fps with the GPU 56% busy. With 6, 8, 12 or 24 GB each frame was decoded once and Lite reached 49 to 52 fps at 99 to 100% GPU. At 3840×1586 the same working set fits in 4 GB, which is why the earlier tests never hit this. The budget now grows with the frame area (6.9 GB for Standard and Lite at 3840×2160, 13.8 GB for Fast) and never exceeds half the RAM. Lite 2× in the app went from 27.6 to 48.8 fps.
+
+### Encoder preset
+
+With a cheap 50% blend in place of RIFE, so that only FFmpeg and NVENC limit the rate, 3× at 3840×2160 encoded at:
+
+| Preset | fps | 4K VMAF at 15.5 Mb/s, Fast 3× | Size of 10 s |
+|---|---:|---:|---:|
+| P3 | 128.1 | 84.868 | 23.4 MB |
+| P4 | 93.8 | 84.769 | 22.4 MB |
+| P5 | 70.5 | 84.774 | 22.4 MB |
+| P7 two-pass | not measured | 84.801 | 22.1 MB |
+
+VMAF compared each encode with the uncompressed output of a 10-second scene from 10:00. A 16-frame lookahead, or turning off temporal AQ, left P5 at 70.5 and 70.7 fps, and forcing split encoding changed nothing on this single-encoder card. P5 cannot pass 72 fps at this size, so the Fast encoder choice is now P4.
+
+### P010 on the GPU
+
+NVENC takes P010, so FFmpeg converted every frame in system memory and NVENC then copied it again, roughly 350 MB of RAM traffic per output frame. Uploading the planar frame with `hwupload_cuda` and converting with `scale_cuda` produced the same P010 checksums on 24 decoded film frames. Fast 3× at P4 went from 57.7 to 69.1 fps.
+
+### Packed YUV frames
+
+With host transfers included, the 3× Fast engine fell from 36 to 29 calls/s in trtexec, with one or two streams alike: on this Windows setup the 100 MB uploads and 100 MB downloads of each call did not overlap with computation. The Fast engine now takes the frame pair as packed 10-bit YUV codes and returns packed YUV, so each frame moves 25 MB instead of 50. The engine builds the half-size RGB picture for motion from averaged Y and the chroma planes, warps Y at full size and chroma at half size, and rounds to whole codes in full precision. Calls that produce several in-between frames run the per-image encoder once instead of once per frame; the reference ONNX evaluator gave identical outputs with and without this sharing. Without encoding, Fast 3× went from 76.3 to 101.3 fps.
+
+To check quality, every second or third source frame of a 4- or 6-second scene from 10:00 was withheld and reconstructed. Luma PSNR against the real frames, averaged over 48 or 96 generated frames:
+
+| Model and rate | Packed YUV | Previous RGB path | YUV against RGB |
+|---|---:|---:|---:|
+| Fast 2× | 43.66 dB | 43.65 dB | 70.0 dB |
+| Fast 3× | 38.22 dB | 38.22 dB | 65.5 dB |
+| Lite 2× | 42.66 dB | 42.44 dB | 57.3 dB |
+| Lite 3× | 37.63 dB | 37.50 dB | 54.2 dB |
+| Standard 2× | 43.02 dB | 42.80 dB | 58.1 dB |
+
+Chroma scores moved by less than 0.1 dB, and source frames passed through bit for bit. The 3× minimum of 15.3 dB was the same scene change in both paths.
+
+Standard and Lite use the same packed frames at 2× and 3×. Their transfers fell from about 5 to 2 ms per call, but building the full-size network input on the GPU added about 3 ms, so 2× speed did not change: Lite ran at 48.8 fps against 49.1 on the RGB path with the new cache, Standard at 39.3 against 40.0. At 3× uploading each pair once helps: Lite ran at 40.3 fps against 37.5.
+
+### Results
+
+| Model and rate | Before | Now | Playback speed |
+|---|---:|---:|---:|
+| Fast 2× | 51.7 fps | 86.9 fps | 1.81× |
+| Fast 3× | 57.3 fps | 84.5 fps | 1.17× |
+| Lite 2× | 27.6 fps | 48.8 fps | 1.02× |
+| Lite 3× | not measured | 40.3 fps | 0.56× |
+| Standard 2× | not measured | 39.3 fps | 0.82× |
+| Standard 3× | not measured | 31.9 fps | 0.44× |
+
+"Before" is the previous build with its P5 default on the same 30 seconds; Fast 3× was measured without the audio and subtitle tracks. A 10-minute Fast 3× export held 82.9 fps (1.15×) over 43,157 frames. The GPU averaged 68.6 °C (71.3 °C at most), 1,675 MHz and 299 W, with the driver reporting its power cap, and the encoder stayed at 99%. Lite cannot reach 72 fps at this size: its engine alone needs 31.6 ms per in-between frame.
+
+### Tried without gain
+
+- Parallel processing 1.5 or 2 (more TensorRT streams and frames ahead): 51.6 and 51.5 fps for Fast 2×, against 51.7.
+- TensorRT builder optimization level 5: 0.6% more engine throughput after an 11-minute build.
+- Letting FFmpeg's CUDA filters share TensorRT's CUDA context: 69.0 against 69.1 fps.
+- Skipping repeated frames, since hand-drawn animation is often held for two frames: none of 4,200 consecutive frame pairs in seven scenes were identical, and the most similar 2.7% still had local motion.
+
+## AI upscaling before RIFE
+
+Measured on 2026-11-28. Source: a 10-second scene (311 frames) of a 3832×1908 SDR web film, downscaled to 1916×954 with Spline36 and encoded with NVENC HEVC 10-bit at 8 Mb/s, the way a 1080p release is made from a 4K master. Each method upscaled it back to 3832×1908; VMAF compared every sixth frame (52 frames) with the real 4K frames, before video encoding. Speed is the upscaling stage alone, two TensorRT streams, fp16.
+
+| Method | Network | Speed | 4K VMAF |
+|---|---|---:|---:|
+| Film | 2xBHI_small_compact_pretrain (Compact, 16 conv, 2×, pixel losses only) | 19.5 fps | **94.61** |
+| Spline36 resize | — | — | 94.30 |
+| Restore | Real-ESRGAN general-x4v3 + general-wdn-x4v3, 50/50, 4× averaged to 2× | 9.8 fps | 90.56 |
+| not adopted | Real-ESRGAN general-x4v3 alone | 9.8 fps | 90.20 |
+| not adopted | 2xNomosUni_compact_multijpg (Compact, 16 conv, 2×, GAN) | 18.8 fps | 87.93 |
+| not adopted | Real-ESRGAN general-wdn-x4v3 alone | 9.6 fps | 87.87 |
+
+In crops of a patterned quilt, the GAN-trained models replaced the weave and grain with smooth or painterly strokes; Film was sharper than Spline36 and kept the texture. In trtexec at 1920×1080 input, the 32-convolution Real-ESRGAN engine took 113 ms per frame and the 16-convolution Compact engines 58 ms, close to the 3090's fp16 tensor throughput for 64-channel 3×3 convolutions.
+
+End to end through the app's export path, a 60-second clip of the same film at 1916×954, Film upscaling to 3840×1912, Fast RIFE 3× and P4: 35.5 fps output (0.49× playback speed), GPU 99%, encoder 41%, 7.5 GB VRAM, 4,314 frames. The time per source frame adds up as upscaling (about 51 ms) plus Fast 3× interpolation (about 35 ms), so a faster upscaling network is the only way to raise it.
+
+### Realtime 1080p to 4K
+
+Measured on 2026-11-28 with the same 60-second 1916×954 clip, output 3840×1912 at 71.93 fps (3×) or 47.95 fps (2×), through the app's export path.
+
+| Upscaling | Frame generation | Encoder | Output fps | Playback speed | GPU | Encoder load |
+|---|---|---|---:|---:|---:|---:|
+| Film, RGB frames | Fast 3× | P4 | 35.5 | 0.49× | 99% | 41% |
+| Realtime, packed YUV | Fast 3× | P4 | 66.9 | 0.93× | 100% | 76% |
+| Realtime, packed YUV | Fast 2× | P4 | 63.9 | 1.33× | 100% | 75% |
+| Realtime, packed YUV | Fastest 3× | P4 | 89.6 | 1.25× | 95% | 99% |
+| Realtime, packed YUV | Fastest 3× | P3 | 99.7 | **1.39×** | 100% | 86% |
+
+The last row also extracts the frame-generation outputs with `ModifyFrame` instead of `std.PropToClip`; with PropToClip the same settings ran at 95.5 fps.
+
+Components, in trtexec at 3832×1908 output with fp16 frames: PULSE fast 2× upscaling 12.5 ms per frame (full PULSE 27.0 ms, Film 51.2 ms, Restore 100 ms); the packed 3× frame-generation engine 22.6 ms of compute per call with half-size motion and 8.2 ms with quarter-size motion, 11.3 ms with host transfers.
+
+Quality: Realtime scored 94.02 4K VMAF on the upscaling test above (Film 94.61, Spline36 94.30, full PULSE 93.99). Its packed-YUV engine matched the RGB path at 65.4 dB PSNR. For frame generation, every third frame of the 4K scene was withheld and rebuilt at 3×: quarter-size motion scored 82.69 VMAF and 37.23 dB luma PSNR, half-size 82.97 and 37.46 dB, over 206 generated frames.
+
+Live playback in mpv with the Realtime 4K settings, untimed with no video output: 1,200 output frames in 14.3 s including startup, 84 fps.
+
+### Game-like playback
+
+Measured on 2026-11-28 with the same 1916×954 clip on a 2560×1440 144 Hz monitor. "Processing" is the VapourSynth graph alone with 32 frames requested ahead; "live untimed" is mpv with no video output as fast as it can go; "live" is mpv's normal renderer (gpu-next) at real speed, counting dropped frames with an mpv script.
+
+Changes, in order, each measured at 4K 5× and 6× (processing, output fps):
+
+| Change | 5× | 6× |
+|---|---:|---:|
+| Before (mpv requested 12 frames at a time; live 6×: 80 fps) | 127 | 143 |
+| Frame-generation blend in half floats, NaN guard only for Lite (engine 19.4 → 15.0 ms at 5×) | 132 | 138 |
+| Unpack each plane in one resizer pass from code / 1023 (CPU unpack 138 → 289 4K frames/s) | 136 | 142 |
+| Upscaler body in INT8 (12.4 → 9.7 ms) | 143 | 149 |
+| Sampling grids built while small (6× engine 22.0 → 18.9 ms) | 152 | 159 |
+
+Interpolation alone on a native 4K source, before the unpack change, stopped at 131 fps at 5× with the GPU 68% busy: the CPU unpack was the limit, which is why the one-pass unpack mattered.
+
+Quality of each change: INT8 upscaling 94.03 VMAF against 94.02; half-float blending and the new grids changed withheld-frame luma PSNR by under 0.01 dB (quarter-size motion 37.223 dB, half-size 37.455 dB) and VMAF by about 0.2 (82.46 and 82.78).
+
+Live, after all changes:
+
+| Output | Rate | Live untimed | Live, real speed |
+|---|---|---:|---:|
+| 2560×1276 (Display) | 6× (143.86 fps) | 219 fps processing | 143.86 fps, 4–7 drops at startup, none in the next 52 s |
+| 3840×1912 | 4× (95.90 fps) | — | smooth, 3 drops |
+| 3840×1912 | 5× (119.88 fps) | about 136 fps | about 30 drops per second |
+| 3840×1912 | 6× (143.86 fps) | about 145 fps | about 80 % of frames dropped |
+
+At 4K the renderer's upload and drawing of every frame compete with the pipeline for the GPU; mpv's fast profile reduced 5× drops only from 538 to 451 in 25 seconds. Export at 4K 3× with P3: 110.5 fps, 1.54× playback speed.
+
+### RTX Video Super Resolution for live 4K
+
+mpv's `d3d11vpp=scaling-mode=nvidia` filter runs NVIDIA RTX Video Super Resolution (driver 621.01; mpv logs "NVIDIA RTX Super Resolution enabled" and accepts P010 directly). Chain for live playback: decode, VapourSynth frame generation at 1916×954 with Fast, automatic upload to D3D11, RTX VSR to 3840×1912, display.
+
+| Live 6× (143.86 fps), real speed, gpu-next | Dropped frames |
+|---|---:|
+| Realtime upscaling to 3840×1912 in VapourSynth, Fastest | about 80 % |
+| Frame generation at 1916×954, RTX VSR to 3840×1912 | 0 of 7,500 |
+
+Quality, from 30 consecutive frames screenshotted in mpv at 3832×1908 (same RGB conversion for every method) and scored against the real 4K frames:
+
+| Upscaler | 4K VMAF | Luma PSNR |
+|---|---:|---:|
+| Film | 92.67 | 50.46 dB |
+| Spline36 | 92.07 | 50.77 dB |
+| Realtime (PULSE fast, INT8) | 91.93 | 49.79 dB |
+| RTX VSR (driver default quality level) | 86.22 | 50.07 dB |
+
+The absolute VMAF here is lower than in the Y4M tests above because the frames pass through mpv's RGB screenshots; the order is what matters. RTX VSR smooths fine texture slightly, which VMAF penalizes.
+
+### Game upscalers in mpv: FSR and NIS
+
+FSR 1 (EASU + RCAS) and NVIDIA Image Scaling run as mpv user shaders while drawing. Quality: 30 frames rendered by mpv's `gpu` filter at 3832×1908 (same renderer, no dithering) against the real 4K frames:
+
+| Upscaler | 4K VMAF | Luma PSNR |
+|---|---:|---:|
+| FSR (sharpness 0.2 stops, the port's default) | 95.19 | 47.64 dB |
+| NIS (sharpness 0.25) | 92.12 | 50.20 dB |
+| Realtime (PULSE fast, INT8) | 91.85 | 49.37 dB |
+| Spline36 | 91.83 | 50.24 dB |
+
+Game mode with FSR, fullscreen 2560×1440, 6× (Fast at 1916×954): 143.86 fps, 0 dropped frames in 5,000. mpv's pass timings per frame: upload 7.1 ms (overlapped, source-size frame), FSR EASU 0.069 ms, FSR RCAS 0.035 ms.
+
+### Live upscalers on three scenes, one harness
+
+24 frames of each of three scenes (Your Monster, dark interior; Runner, 2.4:1; You Can See Everything, 4:3), 1080p sources made from the 4K frames and encoded at 8 Mb/s, upscaled 1.25× into an mpv window of exactly the output size (gpu-next, no dithering, OSD off) and captured with window screenshots. The reference is the 4K source shown in the same window (lanczos downscale). VMAF / luma PSNR:
+
+| Upscaler | Dark interior | 2.4:1 | 4:3 | Mean |
+|---|---|---|---|---|
+| FSR | 88.15 / 42.94 | 100.00 / 52.85 | 98.67 / 49.43 | 95.61 / 48.41 |
+| NIS | 87.25 / 44.02 | 100.00 / 52.89 | 97.63 / 51.13 | 94.96 / 49.35 |
+| Film | 85.17 / 44.83 | 99.23 / 51.48 | 96.06 / 51.31 | 93.49 / 49.21 |
+| Spline36 | 84.82 / 44.93 | 99.36 / 53.95 | 95.52 / 51.63 | 93.23 / 50.17 |
+| Realtime | 84.53 / 44.67 | 98.80 / 51.65 | 95.41 / 50.64 | 92.91 / 48.99 |
+| RTX Video | 82.36 / 44.86 | 98.47 / 53.42 | 93.09 / 51.39 | 91.31 / 49.89 |
+
+The first Realtime capture of the 2.4:1 scene started late while its engine built and was compared with the wrong frames (VMAF 8.5); it was captured again with the engine cached.
+
+mpv's render passes during 4K Realtime 5× playback took 2.5 ms per frame (1.6 ms upload), about 30 % of the GPU at 120 fps on top of a pipeline that reaches 152 fps only with the GPU to itself. That is why live 4K with the app's own upscalers stops at 4×, and why the game upscalers, which run after frame generation at the source size, keep up.
+
+### Live 4K with the app's own models
+
+Realtime upscaling to 3840×1912 and Fastest frame generation, live in mpv's normal renderer at real speed, dropped frames counted with an mpv script:
+
+| Change | 4K 5× (119.88 fps) | 4K 6× (143.86 fps) |
+|---|---|---|
+| Before | about 30 dropped per second | about 80 % dropped |
+| 8-bit frames to mpv (drawing 2.5 → 1.0 ms per frame, upload 1.6 → 0.5 ms) | 10 dropped at startup, none in 4,000 frames after | 36 % dropped |
+| Fastest with shared motion (6× engine 18.9 → 10.6 ms per call) | — | 6 dropped at startup, none in 7,500 frames after |
+
+Shared motion runs RIFE once per source pair, at t = 0.5, scales the flow by 2t and 2(1 − t) for each in-between time and shifts the blend mask's odds by (1 − t)/t. On every third frame of the 4K scene withheld and rebuilt at 3×: quarter-size motion 82.32 VMAF / 36.97 dB shared against 82.46 / 37.22 dB per frame; half-size 82.70 / 37.10 dB against 82.78 / 37.46 dB. Exports with Fastest at 4K 3× and P3: 110.3 fps, 1.53× playback speed, limited by the encoder.
+
+### Full-frame sweep at 4K
+
+Every frame of the three scenes (311, 96 and 96), upscaled 2× to 4K. FSR and NIS ran in FFmpeg's libplacebo filter (Vulkan) with the mpv shaders, at each sharpness; Realtime and Film in their packed TensorRT engines. Sources and references were decoded with FFMS2 for every method: decoding the 2.4:1 reference with FFmpeg instead lowered every score on that scene to 72–76 VMAF, and comparing FFMS2 output with an FFmpeg-decoded reference misaligned frames. VMAF / luma PSNR:
+
+| Upscaler | Dark interior | 2.4:1 | 4:3 |
+|---|---|---|---|
+| Spline36 | 92.96 / 53.30 | 98.41 / 51.10 | 93.81 / 51.38 |
+| FSR 0 / 0.5 / 0.9 / 1 | 93.93 / 52.56, 94.35 / 52.11, 95.40 / 50.52, 95.97 / 49.29 | 98.96 / 50.07, 99.21 / 49.75, 99.74 / 48.60, 99.93 / 47.66 | 94.43 / 51.12, 94.94 / 50.90, 96.08 / 50.18, 96.60 / 49.55 |
+| NIS 0 / 0.25 / 0.5 / 1 | 92.40 / 53.10, 95.14 / 51.32, 95.44 / 48.05, 95.02 / 44.24 | 98.38 / 51.28, 99.95 / 49.43, 99.99 / 45.70, 100.00 / 41.57 | 92.88 / 51.30, 95.85 / 50.82, 95.92 / 49.37, 95.28 / 46.88 |
+| Realtime | 92.87 / 52.12 | 98.42 / 50.92 | 94.06 / 50.56 |
+| Film | 93.45 / 53.12 | 98.75 / 51.62 | 94.64 / 51.20 |
+
+Speed in the same filter, 1,555 frames from 1916×954 (looped clip), output to GPU frames: 3840×1912 in 3.25 s for Spline36, 3.43 s with FSR and 3.23 s with NIS (454 fps or more, limited by decoding).
+
+### Repeatability of live 4K 6× with the app's own models
+
+Realtime upscaling and Fastest frame generation at 6× (143.86 fps), mpv gpu-next at real speed, 8-bit frames:
+
+| Clip | Output | Frames | Dropped |
+|---|---|---:|---|
+| Your Monster, 1916×954, run 1 | 3840×1912 | 7,500 | 6 at startup, then none |
+| Your Monster, run 2 | 3840×1912 | 8,500 | 7 at startup, then none |
+| Your Monster, run 3 | 3840×1912 | 8,500 | 9 at startup, then none |
+| Runner, 1920×800, 2 minutes | 3840×1600 | 17,000 | 17 at startup, then none |
