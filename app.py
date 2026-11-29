@@ -234,10 +234,60 @@ def _probe_movie(path, _identity):
     container_start = data["format"].get("start_time", "0")
     video["offset"] = float(start if start != "N/A" else 0) - float(
         container_start if container_start != "N/A" else 0)
+    # Matroska keeps the video bitrate in a tag; the container's total (audio included) is the last resort.
+    tags = video.get("tags", {})
+    video["bits"] = float(video.get("bit_rate") or tags.get("BPS") or tags.get("BPS-eng")
+                          or data["format"].get("bit_rate") or 0)
     stream_types = {stream.get("codec_type") for stream in data["streams"]}
     video["split_track_inputs"] = {"audio", "subtitle"} <= stream_types
     inspect_color(path, video, duration)
     return video, rate, duration
+
+
+def movie_settings(video, rate, display):
+    """Options suited to this movie on this screen, and the reasons, for the status line.
+    shortcut: the compression thresholds are rules of thumb in H.264 bits per pixel, not measured; tune them
+    against exports."""
+    settings, reasons = {}, []
+    width, height = video["width"], video["height"]
+    # Size: enlarge to the screen only when the movie is smaller than it in both directions.
+    if display and width < display[0] and height < display[1]:
+        settings.update(resolution="Display", upscale="Realtime")
+        reasons.append(f"{height}p on a {display[0]}×{display[1]} screen: Realtime upscaling")
+        out_width = min(display[0], width * display[1] // height)
+    else:
+        settings.update(resolution="Source", upscale="Off")
+        reasons.append(f"{height}p fills the screen: no upscaling")
+        out_width = width
+    # Frames: the whole multiplier that reaches 60 fps, but no faster than the screen shows.
+    fps = float(rate)
+    multiplier = math.ceil(60 / fps - 0.01)
+    if display:
+        multiplier = min(multiplier, int(display[2] / fps + 0.01))
+    multiplier = max(2, multiplier)
+    settings["rate"] = str(multiplier)
+    # Fast estimates motion at half size: Standard's full-size motion is too slow at 4K.
+    settings["model"] = "Fast" if out_width >= 3200 else "Standard"  # 4K-class, widescreen included
+    reasons.append(f"{multiplier}x frames with {settings['model']} RIFE")
+    # Cleanup: starved encodes show blocks and have already lost their grain; well-fed sub-4K encodes keep film
+    # grain, which flickers between real and generated frames. 4K sources need neither.
+    settings.update(grain="Off", deblock="Off")
+    efficiency = 2 if video.get("codec_name") in ("hevc", "av1", "vp9") else 1  # about twice H.264's
+    bpp = video.get("bits", 0) * efficiency / (width * height * fps)
+    if width >= 3200:
+        reasons.append("4K source: no cleanup")
+    elif not bpp:
+        reasons.append("unknown bitrate: no cleanup")
+    elif bpp < 0.05:
+        settings["deblock"] = "Medium"
+        reasons.append(f"heavily compressed ({bpp:.3f} bits/pixel): Medium deblocking")
+    elif bpp < 0.1:
+        settings["deblock"] = "Light"
+        reasons.append(f"compressed ({bpp:.3f} bits/pixel): Light deblocking")
+    else:
+        settings["grain"] = "Light"
+        reasons.append(f"clean source ({bpp:.2f} bits/pixel): Light grain reduction")
+    return settings, reasons
 
 
 @lru_cache(maxsize=32)
@@ -869,6 +919,10 @@ class App(tk.Tk):
         )
         for button in (self.start, self.sample, self.play, self.game):
             button.configure(state="normal" if button is not self.game or DISPLAY else "disabled")
+        settings, reasons = movie_settings(video, self.source_rate, DISPLAY)
+        for name, value in settings.items():
+            self.settings[name].set(value)
+        self.detail.set("Picked for this movie: " + "; ".join(reasons) + ". Change any option to override.")
         self.update_estimate()
 
     def target(self):

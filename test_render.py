@@ -122,6 +122,29 @@ class UpscaleSizeTests(unittest.TestCase):
         self.assertEqual(output_size({"width": 3840, "height": 2160}, "2160p", upscale=True), (3840, 2160))
         self.assertEqual(output_size({"width": 4096, "height": 2160}, "1080p", upscale=True), (1920, 1012))
 
+    def test_movie_settings_follow_source_and_screen(self):
+        from app import movie_settings
+
+        def pick(width, height, mbps, codec="h264", rate=24, display=(3840, 2160, 144), *names):
+            video = {"width": width, "height": height, "bits": mbps * 1e6, "codec_name": codec}
+            settings = movie_settings(video, rate, display)[0]
+            return tuple(settings[name] for name in names or ("grain", "deblock"))
+
+        self.assertEqual(pick(3840, 2160, 2), ("Off", "Off"))              # 4K: no cleanup
+        self.assertEqual(pick(1280, 720, 0.9), ("Off", "Medium"))          # small web rip
+        self.assertEqual(pick(1920, 1080, 4), ("Off", "Light"))
+        self.assertEqual(pick(1920, 1080, 2, "hevc"), ("Off", "Light"))    # HEVC counts double
+        self.assertEqual(pick(1920, 1080, 25), ("Light", "Off"))           # Blu-ray grade keeps its grain
+        self.assertEqual(pick(1920, 1080, 0), ("Off", "Off"))              # bitrate unknown
+        size = ("resolution", "upscale", "model", "rate")
+        self.assertEqual(pick(1920, 800, 8, "h264", 24, (3840, 2160, 144), *size),
+                         ("Display", "Realtime", "Fast", "3"))             # 1080p film on a 4K 144 Hz screen
+        self.assertEqual(pick(1920, 1080, 8, "h264", 24, (1920, 1080, 60), *size),
+                         ("Source", "Off", "Standard", "2"))               # fills a 60 Hz 1080p screen
+        self.assertEqual(pick(1920, 1080, 8, "h264", 30, None, *size), ("Source", "Off", "Standard", "2"))
+        self.assertEqual(pick(1280, 720, 8, "h264", 23.976, (2560, 1440, 240), *size),
+                         ("Display", "Realtime", "Standard", "3"))
+
     def test_engine_input_is_the_source_up_to_twice_its_size(self):
         from upscale import input_size
 
