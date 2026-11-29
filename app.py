@@ -99,6 +99,7 @@ RTX_VIDEO = "RTX Video"
 # agyild (shaders/). Frames are generated at the source size; the shaders upscale to the window or screen. Over
 # every frame of three film scenes upscaled 2x to 4K, mean VMAF against the real frames was 97.07 for FSR and 96.98
 # for NIS at their defaults, 95.61 for Film, 95.12 for Realtime and 95.06 for Spline36. Live only, like RTX Video.
+BARS = ("Crop", "Keep")  # black bars that come and go, on ultrawide screens during live playback
 SHADERS = {"FSR": ROOT / "shaders" / "FSR.glsl", "NIS": ROOT / "shaders" / "NVScaler.glsl"}
 LIVE_UPSCALERS = (RTX_VIDEO, *SHADERS)
 SHARPNESS = ("Auto", "0", "0.25", "0.5", "0.75", "1")  # Auto keeps each shader's own default
@@ -475,7 +476,7 @@ class Export:
             upscale=self.upscale, shared=self.shared,
         )
 
-    def play_live(self, fullscreen=False):
+    def play_live(self, fullscreen=False, crop_bars=False):
         """Play the source in mpv with the same processing, live. Returns the mpv process."""
         if self.video.get("dovi_map"):
             raise ValueError("Live playback does not map Dolby Vision. Export this movie instead.")
@@ -491,6 +492,9 @@ class Export:
         live = (f"vapoursynth=file=%{len(script)}%{script}:buffered-frames={LIVE_BUFFER[0]}"
                 f":concurrent-frames={LIVE_BUFFER[1]}")
         extra = [f"--fs={'yes' if fullscreen else 'no'}"]
+        if crop_bars and DISPLAY and DISPLAY[0] > 2 * DISPLAY[1]:  # ultrawide: crop bars while a scene has them
+            live = "@bars:lavfi=[cropdetect=round=2:reset=48]," + live  # 48 source frames: 2 s of film
+            extra.append(f"--script={ROOT / 'live-crop.lua'}")
         if self.display:
             name, (width, height), sharpness = self.display
             extra.append(f"--geometry={width}x{height}")  # mpv shrinks a window larger than the screen to fit
@@ -721,13 +725,15 @@ class App(tk.Tk):
         self.grain = tk.StringVar(value="Off")
         self.grain_method = tk.StringVar(value=GRAIN_METHODS[0])
         self.deblock = tk.StringVar(value="Off")
+        self.bars = tk.StringVar(value=BARS[0])
         self.parallel = tk.StringVar(value="1")
         self.encoder_quality = tk.StringVar(value=next(iter(ENCODERS)))
         # The options table, by its name in settings.json. Saved on close and when an export starts.
         self.settings = {"resolution": self.resolution, "upscale": self.upscale, "sharpness": self.sharpness,
                          "model": self.model, "rate": self.rate,
                          "bitrate": self.bitrate, "grain": self.grain, "grain_method": self.grain_method,
-                         "deblock": self.deblock, "parallel": self.parallel, "encoder": self.encoder_quality}
+                         "deblock": self.deblock, "parallel": self.parallel, "encoder": self.encoder_quality,
+                         "bars": self.bars}
         self.live = None
         try:
             self.gpu = subprocess.run([*GPU_QUERY, "--query-gpu=name"], capture_output=True, text=True,
@@ -791,6 +797,7 @@ class App(tk.Tk):
                                           state="readonly", width=14)
         self.deblock_option = ttk.Combobox(table, textvariable=self.deblock, values=tuple(DEBLOCK), width=14)
         self.parallel_entry = ttk.Entry(table, textvariable=self.parallel, width=17)
+        self.bars_option = ttk.Combobox(table, textvariable=self.bars, values=BARS, state="readonly", width=14)
         self.encoder_option = ttk.Combobox(table, textvariable=self.encoder_quality, values=tuple(ENCODERS),
                                            state="readonly", width=20)
         rows = (
@@ -824,6 +831,10 @@ class App(tk.Tk):
             ("Deblocking", self.deblock_option,
              "Repairs blocky compression damage in low-bitrate sources with the DPIR model. Pick a level or type "
              "a strength from 0 to 100. Much slower."),
+            ("Black bars", self.bars_option,
+             "Ultrawide screens, Play live and Game mode only. Some films are letterboxed in some scenes and "
+             "full frame in others. Crop removes the bars while a scene has them, so the picture fills the screen's "
+             "height. Keep shows the frame as it is."),
             ("Parallel processing", self.parallel_entry,
              "Scales how many frames are worked on at once. 1 is the tested default. Lower it (0.5) if memory "
              "runs out; raise it (1.5 or 2) if the GPU and CPU are not busy. From 0.25 to 4."),
@@ -880,7 +891,8 @@ class App(tk.Tk):
             return set()
         if saved.get("gpu") != self.gpu:
             saved.pop("encoder", None)  # a different card: let its own encoder test pick the default
-        offered = {"resolution": RESOLUTIONS, "upscale": UPSCALERS, "model": MODELS, "grain_method": GRAIN_METHODS, "encoder": ENCODERS}
+        offered = {"resolution": RESOLUTIONS, "upscale": UPSCALERS, "model": MODELS, "grain_method": GRAIN_METHODS, "encoder": ENCODERS,
+                   "bars": BARS}
         restored = set()
         for name, variable in self.settings.items():
             value = saved.get(name)
@@ -983,7 +995,7 @@ class App(tk.Tk):
                         self.grain_option, self.deblock_option, self.parallel_entry):
             control.configure(state="disabled" if busy else "normal")
         for control in (self.resolution_option, self.upscale_option, self.method_option, self.encoder_option,
-                        self.model_option):
+                        self.model_option, self.bars_option):
             control.configure(state="disabled" if busy else "readonly")
         self.stop.configure(state="normal" if busy else "disabled")
 
@@ -1081,7 +1093,7 @@ class App(tk.Tk):
             self.player.terminate()  # one live player at a time; both would share the GPU
         self.save_settings()
         try:
-            self.player = self.make_job(options, CACHE / "live.mkv", False).play_live(fullscreen)
+            self.player = self.make_job(options, CACHE / "live.mkv", False).play_live(fullscreen, self.bars.get() == BARS[0])
         except (OSError, ValueError) as error:
             messagebox.showerror("Could not start live playback", str(error))
             return

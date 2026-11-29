@@ -44,6 +44,8 @@ More sharpening raises VMAF and lowers PSNR: VMAF rewards crisp edges, PSNR coun
 
 **Sharpness** (Auto, or 0 to 1) sets FSR's and NIS's sharpening from the app; Auto keeps their defaults (FSR 0.9 on this scale, NIS 0.25). RTX Video's quality level (1 to 4, or Auto) is a driver setting in the NVIDIA App under RTX Video; NVIDIA documents no other way to set it. Auto lowers the level as GPU load rises, and frame generation keeps the GPU busy, so a fixed level 4 may score better than the default measured here.
 
+**Black bars** (Crop or Keep; ultrawide screens wider than 2:1 only) handles films that are letterboxed in some shots and full frame in others, such as IMAX releases. With Crop, Play live and Game mode run cropdetect on the decoded source frames and `live-crop.lua` crops mpv's picture to the bars while they last, so the film fills the screen's height. It follows the film one to two seconds behind: cropdetect keeps the largest picture of the last 2 seconds, a crop changes only after two matching readings half a second apart, and only bars of equal height at top and bottom count, so a dark sky or floor is never cut off. On Street Fighter (2026), letterboxed 1920×824 shots inside a 1920×1040 frame, it cropped and uncropped with each switch and left a dark scene alone. Exports are never cropped.
+
 ## Realtime 1080p to 4K
 
 Click **Realtime 4K settings**: Realtime upscaling to 2160p, the Fastest RIFE model at 3×, and the Fastest (P3) encoder. On an RTX 3090 a 60-second 1916×954 clip of a web film exported to 3840×1912 at 71.93 fps in 110.5 output frames per second, **1.54× playback speed**, with the GPU at 100% and the encoder at 93%. Without an encoder or a screen, the processing alone reached 159 fps at 6× and 152 fps at 5×.
