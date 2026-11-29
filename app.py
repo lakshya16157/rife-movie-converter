@@ -1220,6 +1220,19 @@ class App(tk.Tk):
 
 
 if __name__ == "__main__":
+    # "app.py --game <movie>": Game mode from Explorer's right-click menu, without showing the app.
+    if len(sys.argv) == 3 and sys.argv[1] == "--game":
+        app = App()
+        app.withdraw()
+        app.save_settings = lambda: None  # a shortcut launch leaves the app's own options as they were
+        if not DISPLAY:
+            messagebox.showerror("Game mode", "Windows did not report the screen's size and refresh rate.")
+        else:
+            app.load_movie(Path(sys.argv[2]))  # shows its own error if the file is not a movie
+            if app.source:
+                app.game_mode()  # mpv keeps playing after this process exits
+        app.destroy()
+        sys.exit()
     app = App()
     if PREFERRED_MOVIE.is_file():
         movie = Path(PREFERRED_MOVIE.read_text(encoding="utf-8").strip())
