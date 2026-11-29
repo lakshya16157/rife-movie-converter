@@ -21,8 +21,7 @@ pause
 exit /b 0
 
 :remove
-for %%e in (.mkv .mp4 .m4v .mov .avi .webm .ts .m2ts .wmv) do (
-    reg delete "HKCU\Software\Classes\SystemFileAssociations\%%e\shell\RIFEGameMode" /f >nul 2>&1
-)
+rem Also deletes the file-type keys this script created, but only when nothing else is in them.
+powershell -NoProfile -Command "foreach ($e in '.mkv','.mp4','.m4v','.mov','.avi','.webm','.ts','.m2ts','.wmv') { $k = 'HKCU:\Software\Classes\SystemFileAssociations\' + $e; Remove-Item ($k + '\shell\RIFEGameMode') -Recurse -ErrorAction SilentlyContinue; foreach ($p in ($k + '\shell'), $k) { if ((Test-Path $p) -and -not (Get-ChildItem $p) -and -not (Get-Item $p).Property) { Remove-Item $p } } }"
 echo Removed "Play in Game mode" from the right-click menu.
 pause
