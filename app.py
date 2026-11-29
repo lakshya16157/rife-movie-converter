@@ -686,6 +686,12 @@ class App(tk.Tk):
             self.gpu = ""
         self.detected = None
         restored = self.restore_settings()
+        # First run on this PC: export at the screen's own size, enlarged with Realtime, the AI upscaler that
+        # keeps up with playback. Saved choices win.
+        if DISPLAY:
+            for name, value in (("resolution", "Display"), ("upscale", "Realtime")):
+                if name not in restored:
+                    self.settings[name].set(value)
         if self.gpu:
             if "encoder" not in restored:  # the encoder last used on this card wins over its measured default
                 threading.Thread(target=lambda: setattr(self, "detected", best_encoder(self.gpu)), daemon=True).start()
